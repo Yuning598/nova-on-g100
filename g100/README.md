@@ -1,6 +1,6 @@
 # NOVA for the original DC-G100
 
-[Project home](../README.md)
+[Project home](../README.md) · [简体中文](../README_CN.md) · [Beta changes](../CHANGELOG.md)
 
 An experimental port of NOVA to the **original Panasonic LUMIX DC-G100**, by MrJoshua. It runs from the SD card and uses temporary memory only: nothing is written to the camera's flash, and taking the battery out for 30 seconds removes it.
 
@@ -10,11 +10,13 @@ An experimental port of NOVA to the **original Panasonic LUMIX DC-G100**, by MrJ
 
 It is made for one firmware build, known here as **1.31**. That camera shows "Ver 1.3" in its menu, but so do cameras with at least one other build. The loader script checks the camera's code first, and stops before changing anything if it does not match.
 
-It has been tested on one 1.31 camera.
+For this fork’s 1.31 beta, basic startup and menu operation were checked on one camera. The application and LUT pack are listed in [SHA256SUMS](SHA256SUMS). Run `shasum -a 256 -c g100/SHA256SUMS` from the repository root to verify both files.
 
 There is also a separate **version for build 1.30**, working on one camera. See [NOVA for build 1.30](docs/TESTING-1.30.md). The rest of this page is about 1.31.
 
 ## What works
+
+The table below records **upstream** results, not a fresh validation of every feature in this fork.
 
 | Feature | Status |
 |---|---|
@@ -33,7 +35,7 @@ The interface is in English only, to save memory.
 
 ## Install
 
-You need a Mac or Linux computer with Python 3, a spare SD card, and the read tool from [lumix-gx8-usb-service](https://github.com/gavenomix/lumix-gx8-usb-service) at `~/github/lumix-gx8-usb-service`, with its requirements installed. I have only tried this on a Mac.
+You need a Mac or Linux computer with Python 3, a spare SD card, and the read tool from [lumix-gx8-usb-service](https://github.com/gavenomix/lumix-gx8-usb-service) at `~/github/lumix-gx8-usb-service`, with its requirements installed. Upstream tested this procedure on macOS. This fork does not bundle the external USB dependency or a machine-specific adapter.
 
 1. Copy `g100/dist/G100DLDR.BIN` and `dist/firmware-v0.913/NOVALUTS.BIN` to the top level of the card. The second file holds the film colours.
 2. Unplug USB and take the camera's battery out for 30 seconds.
@@ -88,15 +90,27 @@ NOVA creates `NOVA.CFG`, `NOVA.NEW` and `NOVA.RUN` on the card.
 
 ## Build
 
-You need `arm-none-eabi-gcc`, Python 3 with the packages in `developer/simulator/requirements.txt`, and a copy of [frxncyyy/nova](https://github.com/frxncyyy/nova) at commit `a9cc1b0`:
+Use `arm-none-eabi-gcc`, Python 3 with the packages in `developer/simulator/requirements.txt`, and [frxncyyy/nova at a9cc1b0](https://github.com/frxncyyy/nova/tree/a9cc1b0e83dbb9e46ed2e8461c1ce703b6fa3fb1). Pass an **absolute path** to that separate NOVA checkout:
 
 ```
-python3 g100/source/build.py <path to nova>
+python3 -I g100/source/build.py /absolute/path/to/nova 131
 ```
 
 The result is `g100/source/obj/G100DLDR.BIN`. Add `130` to the end of the command to make `G100DL30.BIN` for build 1.30 instead. Most of the code is shared with NOVA and NOVA-on-G100D; `g100/source/` holds only what is different on this camera.
 
 Camera addresses, hooks and pitfalls are in [docs/FINDINGS.md](docs/FINDINGS.md). No Panasonic firmware is included here. Please do not add firmware files or memory dumps.
+
+### Offline UI tests
+
+With the ARM toolchain and [uv](https://docs.astral.sh/uv/) installed, run from the repository root:
+
+```sh
+uv run --no-project --python 3.12 --with unicorn==2.1.4 --with pyelftools==0.32 \
+  python -I g100/source/build.py /absolute/path/to/nova 131 --test-ui
+cmp g100/source/obj/G100DLDR.BIN g100/dist/G100DLDR.BIN
+```
+
+Nine tests run on the production ELF. Two use a separate ELF with platform inlining disabled to check buffer replacement and the last viewfinder row. They simulate hardware services, not a complete camera. No USB connection or camera firmware is needed. The comparison checks exact bytes with the reference toolchain (GCC 16.2.0, binutils 2.47); other versions may differ.
 
 ## Roadmap
 
@@ -115,6 +129,7 @@ Planned or being looked into. Nothing here is promised, and some of it may turn 
 - NOVA by frxncyyy and contributors
 - NOVA-on-G100D by SodaPromise
 - DC-G100 port by MrJoshua
+- Build 1.31 stability changes and tests by Yuning598
 
 MIT with the Commons Clause (not for sale). See [LICENSE](../LICENSE) and [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 
