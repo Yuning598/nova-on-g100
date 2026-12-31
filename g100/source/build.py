@@ -2,6 +2,8 @@
 import sys,subprocess as sp,os
 H=os.path.dirname(os.path.abspath(__file__));os.chdir(H);[os.makedirs(d,exist_ok=True) for d in('out','obj')]
 FW=sys.argv[2] if len(sys.argv)>2 else '131';assert FW in('131','130');os.environ['G100_VER']=FW[0]+'.'+FW[1:]
+if sys.argv[3:] and (FW != '131' or sys.argv[3:] != ['--test-ui']):
+    sys.exit('Usage: build.py <absolute NOVA source root> [131 [--test-ui] | 130]')
 NAME={'131':'G100DLDR.BIN','130':'G100DL30.BIN'}[FW]
 D=H+'/../../developer';U=sys.argv[1]+'/developer/src'
 sys.path[:0]=[D+'/simulator',D+'/s9_bridge/sim']
@@ -29,3 +31,12 @@ sp.check_call([cc,*cpu,'-nostdlib','-Wl,--gc-sections','-T','g100.ld','-o','obj/
 sp.check_call(['arm-none-eabi-objcopy','-O','binary','obj/nova.elf','obj/nova.bin'])
 d=open('obj/nova.bin','rb').read();d+=b'\0'*(-len(d)%512);assert d[:4]==b'G100' and len(d)<0x6B000
 open('obj/'+NAME,'wb').write(d)
+
+# Keep render() callable for the emulator without changing the shipping image.
+if sys.argv[3:] == ['--test-ui']:
+    test_obj = 'obj/plat_ui_test.o'
+    sp.check_call([cc, *F, '-fno-inline', '-c', 'out/plat_g100.c', '-o', test_obj])
+    test_objs = [test_obj if o == 'obj/plat_g100.o' else o for o in objs]
+    sp.check_call([cc, *cpu, '-nostdlib', '-Wl,--gc-sections', '-T', 'g100.ld',
+                   '-o', 'obj/ui-test.elf', *test_objs, '-lgcc'])
+    sp.check_call([sys.executable, '-I', '../tests/test_ui.py'])
