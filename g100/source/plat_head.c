@@ -70,13 +70,14 @@ static u8  stack[12 * 1024] __attribute__((aligned(8)));
 static ctsk_t ctsk;
 static u32 band_hash[VIS_H / BAND_H + 1];
 static int hash_ok;
-static u32 hash_fb;
+static u32 hash_fb[2];
 static u16 packed[2][LUT3D_PACKED_U16] __attribute__((aligned(64)));
 static volatile u32 packed_front;
 static u8  lut_tmp[2187];
 
 static volatile u32 ticks_ms, ui_dirty, open_req, close_req, wait_release, live, raw_keys, last_input;
 static volatile u32 chip_ready, raw_half, chip_ofs;
+static int is_running(void);
 typedef struct { u32 edge, held; } key_ev;
 #define QM 15u
 static volatile key_ev kq[QM + 1];
@@ -96,7 +97,8 @@ static int buffers(u32 *fb)
 }
 static void flush_rows(u32 fb, u32 x, u32 y, u32 w, u32 h)
 {
-    u32 a = (fb + x * 4u) & ~63u, n = w * 4u + 64u;
+    u32 a = (fb + x * 4u) & ~63u;
+    u32 n = ((fb + (x + w) * 4u + 63u) & ~63u) - a;
     for (u32 j = y; j < y + h; j++) dcache_clean_inv((void *)(a + j * STRIDE * 4u), n);
 }
 static void clear_rect(u32 x0, u32 y0, u32 w, u32 h)     /* the camera repaints its own icons at the next swap */
@@ -117,10 +119,10 @@ static void clear_screen(void)
 {
     if (menu_ofs || DISPLAY_EVF) clear_rect(0, 0, 1280, 960); else clear_rect(0, 0, VIS_W, VIS_H);
 }
-static int swap_reg_ok(void)
+static volatile u32 *swap_reg(void)
 {
     u32 r = OSD_MGR[0x2C / 4];
-    return r >= 0x04A80000u && r <= 0x0FF00000u && !(r & 3);
+    return r >= 0x04A80000u && r <= 0x0FF00000u && !(r & 3) ? (volatile u32 *)r : 0;
 }
 
 /* ---- NOVA platform interface ---- */
@@ -210,7 +212,7 @@ int  p_screenshot(void) { return 0; }
 #define LUT_TAG 0x4B4F0000u
 __attribute__((used)) void lut_pre(volatile u32 *sec)
 {
-    if (S.magic != MAGIC) return;
+    if (S.magic != MAGIC || !is_running()) return;
     u32 a = (u32)sec;
     if (a < 0x06A00000u || a > 0x0FF00000u || (a & 3) || sec[0] > 1 || sec[2] > 77) return;
     S.beat++;
@@ -240,7 +242,7 @@ static u32 to_nova(u32 g)
 static u32 fn1_armed;
 static int key_pre(volatile u32 *rec)
 {
-    if (S.magic != MAGIC || S.beat > BEAT_MAX) return 0;
+    if (S.magic != MAGIC || !is_running() || S.beat > BEAT_MAX) return 0;
     u32 a = (u32)rec;
     if (a < 0x04A80000u || a > 0x0FF00000u || (a & 3)) return 0;
     S.keys++;
@@ -264,7 +266,7 @@ static int key_pre(volatile u32 *rec)
         if (held == G_FN1 && !down) return 1;
         fn1_armed = 0;
         if (held || up != G_FN1) return 0;
-        open_req = 1;
+        open_req = live;
         return 1;
     }
     if (down & G_FN1) { close_req = 1; wait_release = 1; return 1; }
@@ -284,7 +286,7 @@ __attribute__((used)) int key_filter(volatile u32 *rec)
 }
 
 /* ---- touch: camera's touch task. 640 x 480 in, 720 x 480 for NOVA ---- */
-__attribute__((used)) int menu_owns_input(void) { return S.magic == MAGIC && S.open && S.beat <= BEAT_MAX; }
+__attribute__((used)) int menu_owns_input(void) { return is_running() && S.open && S.beat <= BEAT_MAX; }
 static void tq_push(int x, int y, u32 st)
 {
     u32 h = tq_head, n = (h + 1u) & QM;
@@ -298,7 +300,7 @@ static void tq_push(int x, int y, u32 st)
 }
 __attribute__((used)) int touch_pre(const volatile u16 *p)
 {
-    if (S.magic != MAGIC) return 0;
+    if (S.magic != MAGIC || !is_running()) return 0;
     if ((u32)p < 0x04A80000u || (u32)p > 0x0FF00000u || ((u32)p & 1u)) return 0;
     u32 ev = p[4]; int x = p[0] + (p[0] >> 3), y = p[1];
     S.touches++; S.touch_xy = (u32)p[0] | (u32)p[1] << 16; last_input = ticks_ms;
@@ -407,22 +409,26 @@ static void draw_guides(const u32 *fbs)
         hud_key[k] = any ? key : 0;
     }
 }
-static int is_running(void);
 __attribute__((used)) int swap_hold(u32 *idx)
 {
     if (S.magic != MAGIC) return 0;
-    if (S.open && !is_running()) { S.magic = 0; return 0; }     /* memory from before a power-switch restart */
+    if (!is_running()) {                                        /* memory from before a power-switch restart */
+        if (S.task_id >= 235u && S.task_id <= 237u) S.magic = 0;
+        return 0;
+    }
     S.swaps++;
     if (++S.beat > BEAT_MAX) {                          /* our task has stopped: let go of everything */
         if (S.open) { S.open = 0; S.stood_down++; }
         chip_ready = 0; return 0;
     }
+    u32 fb[2];
     if (S.open) {
+        volatile u32 *r = swap_reg();
+        if (!r || !idx || ((u32)idx & 3u) || !buffers(fb)) { close_req = 1; return 0; }
         S.held_swaps++;
-        *idx = ((volatile u32 *)OSD_MGR[0x2C / 4])[3] >> 16;
+        *idx = r[3] >> 16;
         return 1;
     }
-    u32 fb[2];
     if (!buffers(fb)) return 0;
     draw_guides(fb);
     if (chip_ready) {
@@ -445,7 +451,7 @@ __attribute__((used)) int swap_hold(u32 *idx)
 static volatile u32 mask_layers;
 __attribute__((used)) void vis_pre(u32 *v)
 {
-    if (S.magic != MAGIC || !mask_layers || !S.open || S.beat > BEAT_MAX || v[0] > 1u || !v[1]) return;
+    if (S.magic != MAGIC || !is_running() || !mask_layers || !S.open || S.beat > BEAT_MAX || v[0] > 1u || !v[1]) return;
     v[4] = v[5] = v[6] = 0;                             /* layers A, B, C */
     v[8] = v[9] = 0;
     S.vis_masked++;
@@ -466,7 +472,7 @@ extern int g100d_active_grain(void);
 static volatile u32 fx_level;                           /* 0 = off, 1 to 3 */
 __attribute__((used)) void fx_pre(u32 *fx)
 {
-    if (S.magic != MAGIC) return;
+    if (S.magic != MAGIC || !is_running()) return;
     S.fx_calls++;
     u32 v = fx_level;
     if (!(S.hooks & 0x40u) || !v || v > 3u || S.open || S.beat > BEAT_MAX) return;
@@ -481,7 +487,7 @@ extern int g100d_active_livend(void);
 static volatile u32 lnd_mode, lnd_max;                  /* fixed while a composite is running */
 __attribute__((used)) int lnd_merge(const u32 *prev, const u32 *cur, u32 *out)      /* three worker tasks at once */
 {
-    if (S.magic != MAGIC || !lnd_mode || S.beat > BEAT_MAX) return 0;
+    if (S.magic != MAGIC || !is_running() || !lnd_mode || S.beat > BEAT_MAX) return 0;
     u32 f = LC_FRAME;
     u32 n = lnd_max && f - 1u > lnd_max ? lnd_max : f - 1u;
     if (S.lnd_frames != n) S.lnd_frames = n;
@@ -559,8 +565,8 @@ static void nap(u32 ms)
 static int render(void)
 {
     u32 fb[2]; int sent = 0;
-    if (!buffers(fb)) return 0;
-    if (fb[0] != hash_fb) hash_ok = 0;
+    if (!buffers(fb)) { hash_ok = 0; close_req = 1; return 0; }
+    if (fb[0] != hash_fb[0] || fb[1] != hash_fb[1]) hash_ok = 0;
     u32 o = DISPLAY_EVF ? 160u : 0;
     if (o != menu_ofs) { clear_screen(); menu_ofs = o; clear_screen(); hash_ok = 0; }   /* eye to or from the viewfinder */
     u32 org = o * STRIDE + o;
@@ -578,7 +584,7 @@ static int render(void)
         }
         S.beat = 0; sent++;
     }
-    hash_fb = fb[0]; hash_ok = 1; S.renders++;
+    hash_fb[0] = fb[0]; hash_fb[1] = fb[1]; hash_ok = 1; S.renders++;
     return sent;
 }
 #define CHIP_MS 4000u
@@ -647,7 +653,7 @@ static void nova_task(u32 exinf)
     u32 fb[2]; int ok = 0;
     (void)exinf;
     S.stage = 1;
-    for (int i = 0; i < 400 && !ok; i++) { ok = buffers(fb) && swap_reg_ok(); nap(25); }
+    for (int i = 0; i < 400 && !ok; i++) { ok = buffers(fb) && swap_reg(); nap(25); }
     if (!ok) idle_forever(0xE1);
     if (marker_starting()) { marker("skipped\n"); idle_forever(0xE2); }
     marker("starting\n");
@@ -689,11 +695,11 @@ static void nova_task(u32 exinf)
     for (;;) {
         if (!marked && ticks_ms - up >= 2000u) { marker("ready\n"); marked = 1; S.stage = 6; }
         if (open_req && !S.open) {
-            open_req = 0; close_req = 0;
-            if (!buffers(fb) || !swap_reg_ok()) { nap(16); continue; }
             chip_ready = 0;
             __asm__ volatile("dmb sy" ::: "memory");
             nap(20);
+            if (!open_req || !live || !buffers(fb) || !swap_reg()) { open_req = 0; continue; }
+            open_req = 0; close_req = 0;
             can_lease(1);
             kq_tail = kq_head; tq_tail = tq_head; hash_ok = 0;
             menu_open();
